@@ -10,7 +10,7 @@ type outcome = Accept | Rejected of string | Declined of string
 let progress = Sys.getenv_opt "WARRANT_PROGRESS" <> None
 let announce what name = if progress then Printf.eprintf "%s %s\n%!" what (Name.to_string name)
 
-let admit_item env (item : Parser.item) =
+let admit_item ~v32 env (item : Parser.item) =
   match item with
   | Parser.Meta | Parser.Table_entry -> ()
   | Parser.Axiom { name; lparams; ty; unsafe } ->
@@ -79,7 +79,7 @@ let admit_item env (item : Parser.item) =
       in
       Env.add_thm env name lparams ~ty:ty_ev ~prop ~value:val_ev ~conv
   | Parser.Quot { name; lparams; ty; kind } ->
-      Env.add_quot env (Quot.admit env kind name lparams ty)
+      Env.add_quot env (Quot.admit ~v32 env kind name lparams ty)
   | Parser.Inductive blk -> Env.add_inductive env (Ind.admit env blk)
 
 let run ?(on_decl = fun (_ : int) -> ()) ?(on_env = fun (_ : Env.t) -> ()) (ic : in_channel) :
@@ -105,7 +105,7 @@ let run ?(on_decl = fun (_ : int) -> ()) ?(on_env = fun (_ : Env.t) -> ()) (ic :
          | _ ->
              incr count;
              on_decl !count);
-         admit_item env item;
+         admit_item ~v32:(Parser.is_v32 p) env item;
          Tc.end_decl ()
        done
      with End_of_file -> ());

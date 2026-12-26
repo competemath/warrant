@@ -14,6 +14,12 @@ type induct = {
   is_rec : bool;
   is_reflexive : bool;
   nnested : int;
+  is_impredicative : bool;
+  is_k : bool;
+  has_projections : bool;
+  has_eta : bool;
+  has_large_elim : bool;
+  is_v32 : bool;
 }
 
 type ctor = { induct : Name.t; cidx : int; cparams : int; nfields : int }

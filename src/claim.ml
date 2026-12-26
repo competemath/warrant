@@ -3,6 +3,16 @@
 
 type rule = { ctor : Name.t; nfields : int; rhs : Expr.t }
 
+type ind_flags =
+  | V31 of { is_reflexive : bool }
+  | V32 of {
+      is_impredicative : bool;
+      is_k : bool;
+      has_projections : bool;
+      has_eta : bool;
+      has_large_elim : bool;
+    }
+
 type ind_type = {
   name : Name.t;
   lparams : Name.t list;
@@ -12,7 +22,7 @@ type ind_type = {
   nparams : int;
   nindices : int;
   is_rec : bool;
-  is_reflexive : bool;
+  flags : ind_flags;
   nnested : int;
   unsafe : bool;
 }

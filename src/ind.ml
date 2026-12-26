@@ -54,8 +54,8 @@ let fresh_elim_name lps =
 
 let rec_name n = Name.str n "rec"
 
-(* A block as the derivation sees it: names and types only. *)
-type spec = { tn : Name.t; tty : E.t; sctors : (Name.t * E.t) list }
+(* A block as the derivation sees it: names, types and (in format 3.2.x) claimed flags. *)
+type spec = { tn : Name.t; tty : E.t; sctors : (Name.t * E.t) list; sflags : Claim.ind_flags }
 type derived = { inds : Decl.t list; ctors : Decl.t list; recs : Decl.t list }
 
 type tinfo = {
@@ -80,6 +80,63 @@ type cinfo = {
 let mk_pi st fvs body = Tc.mk_binding st E.pi (List.rev fvs) body
 let mk_lam st fvs body = Tc.mk_binding st E.lam (List.rev fvs) body
 
+let rec list_phys_equal a b =
+  match (a, b) with
+  | [], [] -> true
+  | x :: xs, y :: ys -> x == y && list_phys_equal xs ys
+  | _ -> false
+
+(* Lean 4.38 (inductive.cpp:check_uniform_ind_occs): every syntactic occurrence of a datatype being
+   declared in a constructor type must be applied to the declaration's universe levels and parameter
+   bound variables. *)
+let check_uniform_ind_occs ~lps ~np (specs : spec list) =
+  let levels = List.map Level.param lps in
+  let ind_names = List.map (fun s -> s.tn) specs in
+  let is_bvar_i i (e : E.t) = match e.node with E.BVar j -> i = j | _ -> false in
+  let check_ctor cname cty =
+    let rec walk depth (t : E.t) =
+      let fn = E.get_app_fn t in
+      let args = E.get_app_args t in
+      let descend =
+        match fn.node with
+        | E.Const (n, ls) when List.memq n ind_names ->
+            if List.length args > np then true
+            else begin
+              let ok =
+                List.length args = np
+                && depth >= np && list_phys_equal ls levels
+                && List.for_all Fun.id (List.mapi (fun i a -> is_bvar_i (depth - 1 - i) a) args)
+              in
+              if not ok then
+                reject "constructor %s: non-uniform occurrence of %s" (Name.to_string cname)
+                  (Name.to_string n);
+              false
+            end
+        | _ -> true
+      in
+      if descend then
+        match t.node with
+        | E.App (f, a) ->
+            walk depth f;
+            walk depth a
+        | E.Lam (d, b) | E.Pi (d, b) ->
+            walk depth d;
+            walk (depth + 1) b
+        | E.Let (ty, v, b) ->
+            walk depth ty;
+            walk depth v;
+            walk (depth + 1) b
+        | E.Proj (_, _, s) -> walk depth s
+        | E.BVar _ | E.FVar _ | E.Sort _ | E.Const _ | E.Nat _ | E.Str _ | E.Bytes _ -> ()
+    in
+    walk 0 cty
+  in
+  List.iter (fun s -> List.iter (fun (cn, cty) -> check_ctor cn cty) s.sctors) specs
+
+let count_pi_binders (e : E.t) =
+  let rec go acc (t : E.t) = match t.E.node with E.Pi (_, b) -> go (acc + 1) b | _ -> acc in
+  go 0 e
+
 (* ---- derivation ---- *)
 
 let derive env ~lps ~np (specs : spec list) : derived =
@@ -88,6 +145,12 @@ let derive env ~lps ~np (specs : spec list) : derived =
   let levels = List.map Level.param lps in
   let ind_const (s : spec) = E.const s.tn levels in
   let has_ind_occ e = E.exists_const (fun n -> List.memq n all) e in
+  let is_v32 = match (List.hd specs).sflags with Claim.V32 _ -> true | Claim.V31 _ -> false in
+  let v32_of (s : spec) =
+    match s.sflags with
+    | Claim.V32 f -> (f.is_impredicative, f.is_k, f.has_projections, f.has_eta, f.has_large_elim)
+    | Claim.V31 _ -> (false, false, false, false, false)
+  in
   let tinfos =
     List.mapi
       (fun k s -> { k; s; indices = []; major = (0, E.fvar 0); motive = (0, E.fvar 0) })
@@ -118,6 +181,9 @@ let derive env ~lps ~np (specs : spec list) : derived =
         (fun ti ->
           ignore (Tc.check_type st ti.s.tty);
           let rec peel ty i indices =
+            let ty =
+              if is_v32 then match ty.E.node with E.Pi _ -> ty | _ -> Tc.whnf st ty else ty
+            in
             match ty.E.node with
             | E.Pi (d, b) ->
                 if i < np then
@@ -156,27 +222,79 @@ let derive env ~lps ~np (specs : spec list) : derived =
       let res_zero = Level.is_zero res_level in
       let is_not_zero = Level.is_never_zero res_level in
       let nindices ti = List.length ti.indices in
-      List.iter
-        (fun ti ->
-          Env.assume ov
-            {
-              Decl.name = ti.s.tn;
-              lparams = lps;
-              ty = ti.s.tty;
-              kind =
-                Decl.Induct
-                  {
-                    all;
-                    ctors = List.map fst ti.s.sctors;
-                    nparams = np;
-                    nindices = nindices ti;
-                    is_rec;
-                    is_reflexive;
-                    nnested = 0;
-                  };
-            })
-        tinfos;
-      (* 2. the constructors *)
+      let t0_imp, t0_k, _, t0_eta, t0_le = v32_of (List.hd specs) in
+      if is_v32 then begin
+        let nm0 = Name.to_string (List.hd specs).tn in
+        if t0_imp && not res_zero then
+          reject "inductive %s: marked impredicative but does not live in Prop" nm0;
+        List.iter
+          (fun ti ->
+            let _, ti_k, has_p, has_e, _ = v32_of ti.s in
+            let nm = Name.to_string ti.s.tn in
+            if not has_p then
+              begin if has_e then reject "inductive %s: invalid projection or eta flag" nm
+              end
+            else if List.length ti.s.sctors <> 1 || nindices ti <> 0 || t0_imp || (has_e && is_rec)
+            then reject "inductive %s: invalid projection or eta flag" nm;
+            if ti_k <> t0_k then reject "inductive %s: invalid isK flag" nm)
+          tinfos;
+        if t0_k then begin
+          let zero_fields =
+            match (List.hd specs).sctors with
+            | [ (_, cty) ] -> count_pi_binders cty = np
+            | _ -> false
+          in
+          if ntypes <> 1 || (not res_zero) || not zero_fields then
+            reject "inductive %s: invalid isK flag" nm0
+        end;
+        if t0_le then begin
+          let ok =
+            (not t0_imp)
+            && (is_not_zero
+               || ntypes = 1
+                  &&
+                  match List.length (List.hd specs).sctors with
+                  | 0 -> true
+                  | 1 -> t0_eta || t0_k
+                  | _ -> false)
+          in
+          if not ok then reject "inductive %s: invalid hasLargeElim flag" nm0
+        end
+      end;
+      let assume_inducts target_ov =
+        List.iter
+          (fun ti ->
+            let ti_imp, ti_k, ti_projs, ti_eta, ti_le = v32_of ti.s in
+            Env.assume target_ov
+              {
+                Decl.name = ti.s.tn;
+                lparams = lps;
+                ty = ti.s.tty;
+                kind =
+                  Decl.Induct
+                    {
+                      all;
+                      ctors = List.map fst ti.s.sctors;
+                      nparams = np;
+                      nindices = nindices ti;
+                      is_rec;
+                      is_reflexive;
+                      nnested = 0;
+                      is_impredicative = (if is_v32 then ti_imp else res_zero);
+                      is_k = (if is_v32 then ti_k else false);
+                      has_projections =
+                        (if is_v32 then ti_projs else List.length ti.s.sctors = 1 && nindices ti = 0);
+                      has_eta =
+                        (if is_v32 then ti_eta
+                         else List.length ti.s.sctors = 1 && nindices ti = 0 && not is_rec);
+                      has_large_elim = (if is_v32 then ti_le else true);
+                      is_v32;
+                    };
+              })
+          tinfos
+      in
+      (* 2. the constructors: in format 3.2.x, checked while the inductive types are known only as
+         axioms so a constructor cannot project from or eta-expand the type being declared (lean4#16649). *)
       let which_valid_ind_app t =
         let f = E.get_app_fn t in
         let args = E.get_app_args t in
@@ -190,45 +308,50 @@ let derive env ~lps ~np (specs : spec list) : derived =
                      (fun a p -> a == p)
                      (List.filteri (fun i _ -> i < np) args)
                      param_exprs
+                && ((not is_v32)
+                   || List.for_all
+                        (fun a -> not (has_ind_occ a))
+                        (List.filteri (fun i _ -> i >= np) args))
               then Some ti.k
               else go rest
         in
         go tinfos
       in
-      let rec check_positivity t =
-        let t = Tc.whnf st t in
-        if not (has_ind_occ t) then ()
-        else
-          match t.E.node with
-          | E.Pi (d, b) ->
-              if has_ind_occ d then
-                reject "non-positive occurrence of an inductive type being declared";
-              let _, fv = fresh_local d in
-              check_positivity (E.instantiate1 b fv)
-          | _ -> (
-              match which_valid_ind_app t with
-              | Some _ -> ()
-              | None -> reject "invalid occurrence of an inductive type being declared")
-      in
-      let cinfos_raw =
+      let check_all_ctors ctor_st =
+        let rec check_positivity t =
+          let t = Tc.whnf ctor_st t in
+          if not (has_ind_occ t) then ()
+          else
+            match t.E.node with
+            | E.Pi (d, b) ->
+                if has_ind_occ d then
+                  reject "non-positive occurrence of an inductive type being declared";
+                let _, fv = fresh_local d in
+                check_positivity (E.instantiate1 b fv)
+            | _ -> (
+                match which_valid_ind_app t with
+                | Some _ -> ()
+                | None -> reject "invalid occurrence of an inductive type being declared")
+        in
         List.concat_map
           (fun ti ->
             List.mapi
               (fun cidx (cname, cty) ->
-                ignore (Tc.check_type st cty);
+                ignore (Tc.check_type ctor_st cty);
                 let rec walk t i fields =
                   match t.E.node with
                   | E.Pi (d, b) ->
                       if i < np then begin
                         let pty = (Tc.local_of (fst (List.nth params i))).lty in
-                        if not (Tc.is_def_eq st d pty) then
+                        if not (Tc.is_def_eq ctor_st d pty) then
                           reject "constructor %s: parameters do not match the type's"
                             (Name.to_string cname);
                         walk (E.instantiate1 b (List.nth param_exprs i)) (i + 1) fields
                       end
                       else begin
-                        let s = Tc.ensure_sort st (Tc.infer st ~check:true d) in
-                        if not (res_zero || Level.leq s res_level <> None) then
+                        let s = Tc.ensure_sort ctor_st (Tc.infer ctor_st ~check:true d) in
+                        let impred = if is_v32 then t0_imp else res_zero in
+                        if not (impred || Level.leq s res_level <> None) then
                           reject
                             "constructor %s: a field lives in a universe larger than the type's"
                             (Name.to_string cname);
@@ -249,9 +372,30 @@ let derive env ~lps ~np (specs : spec list) : derived =
               ti.s.sctors)
           tinfos
       in
+      let cinfos_raw =
+        if is_v32 then begin
+          let ctor_ov = Env.overlay env in
+          let ctor_st = Tc.make ctor_ov lps in
+          Fun.protect
+            ~finally:(fun () -> Tc.release ctor_ov)
+            (fun () ->
+              List.iter
+                (fun ti ->
+                  Env.assume ctor_ov
+                    { Decl.name = ti.s.tn; lparams = lps; ty = ti.s.tty; kind = Decl.Axiom })
+                tinfos;
+              check_all_ctors ctor_st)
+        end
+        else begin
+          assume_inducts ov;
+          check_all_ctors st
+        end
+      in
+      if is_v32 then assume_inducts ov;
       (* 3. the eliminator universe *)
       let elim_only_zero =
-        if is_not_zero then false
+        if is_v32 then not t0_le
+        else if is_not_zero then false
         else if ntypes > 1 then true
         else
           match cinfos_raw with
@@ -329,7 +473,8 @@ let derive env ~lps ~np (specs : spec list) : derived =
       let minors = List.map (fun ci -> ci.minor) cinfos in
       let nminors = List.length minors in
       let k_target =
-        ntypes = 1 && res_zero && match cinfos with [ ci ] -> ci.fields = [] | _ -> false
+        if is_v32 then t0_k
+        else ntypes = 1 && res_zero && match cinfos with [ ci ] -> ci.fields = [] | _ -> false
       in
       (* 4. the recursors *)
       let recs =
@@ -341,26 +486,28 @@ let derive env ~lps ~np (specs : spec list) : derived =
                 (E.mk_app (snd ti.motive) (List.map snd ti.indices @ [ snd ti.major ]))
             in
             let rules =
-              List.filter_map
-                (fun ci ->
-                  if ci.tk <> ti.k then None
-                  else
-                    let v =
-                      List.map
-                        (fun (fv, xs, j, idx) ->
-                          let rec_app =
-                            E.mk_app
-                              (E.const (rec_name (ti_of j).s.tn) rec_levels)
-                              (param_exprs @ List.map snd motives @ List.map snd minors @ idx
-                              @ [ E.mk_app fv (List.map snd xs) ])
-                          in
-                          mk_lam st xs rec_app)
-                        ci.recs
-                    in
-                    let e_app = E.mk_app (E.mk_app (snd ci.minor) (List.map snd ci.fields)) v in
-                    let rhs = mk_lam st (params @ motives @ minors @ ci.fields) e_app in
-                    Some { Decl.ctor = ci.cname; nfields = List.length ci.fields; rhs })
-                cinfos
+              if is_v32 && not t0_le then []
+              else
+                List.filter_map
+                  (fun ci ->
+                    if ci.tk <> ti.k then None
+                    else
+                      let v =
+                        List.map
+                          (fun (fv, xs, j, idx) ->
+                            let rec_app =
+                              E.mk_app
+                                (E.const (rec_name (ti_of j).s.tn) rec_levels)
+                                (param_exprs @ List.map snd motives @ List.map snd minors @ idx
+                                @ [ E.mk_app fv (List.map snd xs) ])
+                            in
+                            mk_lam st xs rec_app)
+                          ci.recs
+                      in
+                      let e_app = E.mk_app (E.mk_app (snd ci.minor) (List.map snd ci.fields)) v in
+                      let rhs = mk_lam st (params @ motives @ minors @ ci.fields) e_app in
+                      Some { Decl.ctor = ci.cname; nfields = List.length ci.fields; rhs })
+                  cinfos
             in
             {
               Decl.name = rec_name ti.s.tn;
@@ -384,6 +531,7 @@ let derive env ~lps ~np (specs : spec list) : derived =
       let inds =
         List.map
           (fun ti ->
+            let ti_imp, ti_k, ti_projs, ti_eta, ti_le = v32_of ti.s in
             {
               Decl.name = ti.s.tn;
               lparams = lps;
@@ -398,6 +546,15 @@ let derive env ~lps ~np (specs : spec list) : derived =
                     is_rec;
                     is_reflexive;
                     nnested = 0;
+                    is_impredicative = (if is_v32 then ti_imp else res_zero);
+                    is_k = (if is_v32 then ti_k else k_target);
+                    has_projections =
+                      (if is_v32 then ti_projs else List.length ti.s.sctors = 1 && nindices ti = 0);
+                    has_eta =
+                      (if is_v32 then ti_eta
+                       else List.length ti.s.sctors = 1 && nindices ti = 0 && not is_rec);
+                    has_large_elim = (if is_v32 then ti_le else not elim_only_zero);
+                    is_v32;
                   };
             })
           tinfos
@@ -545,7 +702,22 @@ let elim_nested env ~lps ~np (specs : spec list) : nested =
                           | None -> reject "nested inductive: unknown constructor")
                         jv.ctors
                     in
-                    new_types := !new_types @ [ { tn = aux_name; tty = aux_ty; sctors = ctors } ]
+                    let aux_flags =
+                      match first.sflags with
+                      | Claim.V31 _ -> Claim.V31 { is_reflexive = false }
+                      | Claim.V32 f0 ->
+                          Claim.V32
+                            {
+                              is_impredicative = f0.is_impredicative;
+                              is_k = jv.is_k;
+                              has_projections = jv.has_projections;
+                              has_eta = false;
+                              has_large_elim = f0.has_large_elim;
+                            }
+                    in
+                    new_types :=
+                      !new_types
+                      @ [ { tn = aux_name; tty = aux_ty; sctors = ctors; sflags = aux_flags } ]
                 | _ -> reject "nested inductive: unknown inductive type")
               ji.all;
             !result)
@@ -662,6 +834,11 @@ let admit env (blk : Claim.block) : Evidence.Ind_ok.t =
       if t.lparams <> lps then reject "inductive block: universe parameters differ between types";
       if t.nparams <> np then reject "inductive block: number of parameters differs between types";
       if t.all <> all then reject "inductive block: 'all' is not the block";
+      (match (t0.flags, t.flags) with
+      | Claim.V32 a, Claim.V32 b ->
+          if a.is_impredicative <> b.is_impredicative || a.has_large_elim <> b.has_large_elim then
+            reject "inductive block: 3.2 flags differ between mutual types"
+      | _ -> ());
       if t.unsafe then decline "unsafe inductive types")
     types;
   if List.exists (fun (c : Claim.ctor) -> c.cunsafe) blk.ctor_decls then
@@ -699,9 +876,11 @@ let admit env (blk : Claim.block) : Evidence.Ind_ok.t =
           tn = t.name;
           tty = t.ty;
           sctors = List.map (fun (c : Claim.ctor) -> (c.cname, c.cty)) (ctors_of t);
+          sflags = t.flags;
         })
       types
   in
+  (match t0.flags with Claim.V32 _ -> check_uniform_ind_occs ~lps ~np specs | Claim.V31 _ -> ());
   let nst = elim_nested env ~lps ~np specs in
   let n_orig = List.length specs in
   let n_aux = List.length nst.aux - n_orig in
@@ -798,8 +977,11 @@ let admit env (blk : Claim.block) : Evidence.Ind_ok.t =
       | Decl.Induct i ->
           let nm = Name.to_string t.name in
           if t.is_rec <> i.is_rec then reject "claimed isRec of %s differs from the derivation" nm;
-          if t.is_reflexive <> i.is_reflexive then
-            reject "claimed isReflexive of %s differs from the derivation" nm;
+          (match t.flags with
+          | Claim.V31 { is_reflexive } ->
+              if is_reflexive <> i.is_reflexive then
+                reject "claimed isReflexive of %s differs from the derivation" nm
+          | Claim.V32 _ -> ());
           if t.nnested <> i.nnested then
             reject "claimed numNested of %s differs from the derivation" nm;
           if t.nindices <> i.nindices then
