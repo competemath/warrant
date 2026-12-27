@@ -17,6 +17,7 @@ type spec =
   | Proj of int * int * spec
   | Nat of int
   | Str of string
+  | Bytes of string
 
 let level i =
   let rec go i = if i = 0 then Level.zero else Level.succ (go (i - 1)) in
@@ -36,6 +37,7 @@ let rec build = function
   | Proj (n, i, s) -> E.proj (name n) i (build s)
   | Nat i -> E.nat (Z.of_int i)
   | Str s -> E.str s
+  | Bytes b -> E.bytes b
 
 let rec to_s = function
   | B i -> Printf.sprintf "B%d" i
@@ -49,6 +51,7 @@ let rec to_s = function
   | Proj (n, i, s) -> Printf.sprintf "(proj n%d %d %s)" n i (to_s s)
   | Nat i -> Printf.sprintf "#%d" i
   | Str s -> Printf.sprintf "%S" s
+  | Bytes b -> Printf.sprintf "b%S" b
 
 let rec gen depth =
   let open QCheck.Gen in
@@ -61,6 +64,7 @@ let rec gen depth =
         map2 (fun n ls -> Const (n, ls)) (int_range 0 2) (list_size (int_range 0 2) (int_range 0 2));
         map (fun i -> Nat i) (int_range 0 2);
         map (fun s -> Str s) (oneof_list [ ""; "a"; "b" ]);
+        map (fun b -> Bytes b) (oneof_list [ ""; "a"; "\x00\xff" ]);
       ]
   in
   if depth = 0 then leaf

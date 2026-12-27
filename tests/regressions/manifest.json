@@ -1771,14 +1771,13 @@
   },
   {
    "path": "parse-version-3-2.ndjson",
-   "expect": "decline",
-   "why": "format version 3.2.0: only 3.1.x is read.",
-   "msg": "is not supported"
+   "expect": "accept",
+   "why": "format version 3.2.0 (Lean 4.38+): supported alongside 3.1.x."
   },
   {
    "path": "parse-version-4.ndjson",
    "expect": "decline",
-   "why": "format version 4: only 3.1.x is read.",
+   "why": "format version 4: only 3.1.x and 3.2.x are read.",
    "msg": "is not supported"
   },
   {
@@ -1798,6 +1797,89 @@
    "expect": "decline",
    "why": "PUnit with its rec marked unsafe: the checker does not check unsafe inductive declarations and says so, rather than accepting them unchecked (found by coverage).",
    "msg": "unsafe recursors"
+  },
+  {
+   "path": "parse-version-3-3.ndjson",
+   "expect": "decline",
+   "why": "format version 3.3.0: only 3.1.x and 3.2.x are read.",
+   "msg": "is not supported"
+  },
+  {
+   "path": "v32-features-ok.ndjson.gz",
+   "expect": "accept",
+   "why": "format 3.2.0 real Lean 4.38.0-rc2 export exercising ByteArray literals, String->ByteArray and ByteArray->Array projections, ByteArray.size, ByteArray.getAsNat!, Quot Sort (max 1 u), and small-elim empty recursor rules."
+  },
+  {
+   "path": "v32-bytearray-in-31.ndjson",
+   "expect": "decline",
+   "why": "a byteArrayVal node in a format 3.1.0 file is declined.",
+   "msg": "byteArrayVal requires format 3.2.x"
+  },
+  {
+   "path": "v32-bad-bytearray-odd.ndjson",
+   "expect": "decline",
+   "why": "a byteArrayVal hex string of odd length is malformed.",
+   "msg": "bad byte array literal"
+  },
+  {
+   "path": "v32-bad-bytearray-hex.ndjson",
+   "expect": "decline",
+   "why": "a byteArrayVal with non-hex characters is malformed.",
+   "msg": "bad byte array literal"
+  },
+  {
+   "path": "v32-bytearray-without-type.ndjson",
+   "expect": "reject",
+   "why": "a ByteArray literal in a file with no ByteArray declaration.",
+   "msg": "ByteArray literal without ByteArray"
+  },
+  {
+   "path": "v32-impredicative-not-prop.ndjson",
+   "expect": "reject",
+   "why": "format 3.2.0 inductive in Type claiming isImpredicative: true.",
+   "msg": "marked impredicative but does not live in Prop"
+  },
+  {
+   "path": "v32-eta-without-projs.ndjson",
+   "expect": "reject",
+   "why": "format 3.2.0 inductive claiming hasEta: true with hasProjections: false.",
+   "msg": "invalid projection or eta flag"
+  },
+  {
+   "path": "v32-bad-is-k.ndjson",
+   "expect": "reject",
+   "why": "format 3.2.0 Type inductive claiming isK: true.",
+   "msg": "invalid isK flag"
+  },
+  {
+   "path": "v32-bad-large-elim.ndjson",
+   "expect": "reject",
+   "why": "format 3.2.0 two-constructor Prop inductive claiming hasLargeElim: true.",
+   "msg": "invalid hasLargeElim flag"
+  },
+  {
+   "path": "v32-mutual-flags-differ.ndjson",
+   "expect": "reject",
+   "why": "format 3.2.0 mutual block whose types disagree on isImpredicative.",
+   "msg": "inductive block: 3.2 flags differ between mutual types"
+  },
+  {
+   "path": "v32-nonuniform-ind-occ.ndjson",
+   "expect": "reject",
+   "why": "format 3.2.0 constructor applying the inductive type being declared to a non-uniform parameter.",
+   "msg": "non-uniform occurrence of"
+  },
+  {
+   "path": "v32-proj-no-projections.ndjson",
+   "expect": "reject",
+   "why": "format 3.2.0 projection on an impredicative Prop structure whose hasProjections flag is false.",
+   "msg": "does not have projections"
+  },
+  {
+   "path": "v32-quot-wrong-sort.ndjson",
+   "expect": "reject",
+   "why": "format 3.2.0 Quot declared with old 3.1.0 codomain Sort u instead of Sort (max 1 u).",
+   "msg": "quotient: the type of Quot is not the expected one"
   }
  ]
 }

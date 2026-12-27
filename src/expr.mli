@@ -24,6 +24,7 @@ and node =
   | Let of t * t * t
   | Nat of Z.t
   | Str of string
+  | Bytes of string
   | Proj of Name.t * int * t
 
 val permanently : (unit -> 'a) -> 'a
@@ -40,6 +41,7 @@ val pi : t -> t -> t
 val let_ : t -> t -> t -> t
 val nat : Z.t -> t
 val str : string -> t
+val bytes : string -> t
 val proj : Name.t -> int -> t -> t
 val mk_app : t -> t list -> t
 val get_app_fn : t -> t

@@ -1,7 +1,7 @@
-(** Reads the lean4export NDJSON format (3.1.x) one line at a time. Table references ([in], [il],
-    [ie]) are looked up in hash tables, so sparse and out-of-order indices are fine; a reference to
-    an index that was never defined is a rejection. Metadata fields that the format carries for
-    convenience are returned as claims. *)
+(** Reads the lean4export NDJSON format (3.1.x and 3.2.x) one line at a time. Table references
+    ([in], [il], [ie]) are looked up in hash tables, so sparse and out-of-order indices are fine; a
+    reference to an index that was never defined is a rejection. Metadata fields that the format
+    carries for convenience are returned as claims. *)
 
 open Verdict
 module J = Yojson.Safe
@@ -27,14 +27,16 @@ type t = {
   names : (int, Name.t) Hashtbl.t;
   levels : (int, Level.t) Hashtbl.t;
   exprs : (int, Expr.t) Hashtbl.t;
+  mutable v32 : bool;
 }
 
 let create () =
   let names = Hashtbl.create 4096 and levels = Hashtbl.create 4096 in
   Hashtbl.add names 0 Name.anon;
   Hashtbl.add levels 0 Level.zero;
-  { names; levels; exprs = Hashtbl.create 65536 }
+  { names; levels; exprs = Hashtbl.create 65536; v32 = false }
 
+let is_v32 p = p.v32
 let malformed fmt = Printf.ksprintf (fun s -> decline "malformed input: %s" s) fmt
 let field o k = match List.assoc_opt k o with Some v -> v | None -> malformed "missing field %s" k
 let to_int = function `Int i -> i | j -> malformed "expected an integer, got %s" (J.to_string j)
@@ -139,6 +141,21 @@ let parse_expr p kind v =
         malformed "bad natural literal";
       Expr.nat (Z.of_string digits)
   | "strVal" -> Expr.str (to_str v)
+  | "byteArrayVal" ->
+      if not p.v32 then malformed "byteArrayVal requires format 3.2.x";
+      let hex = to_str v in
+      let len = String.length hex in
+      if len mod 2 <> 0 then malformed "bad byte array literal";
+      let hex_val c =
+        if c >= '0' && c <= '9' then Char.code c - Char.code '0'
+        else if c >= 'a' && c <= 'f' then Char.code c - Char.code 'a' + 10
+        else malformed "bad byte array literal"
+      in
+      let raw =
+        String.init (len / 2) (fun i ->
+            Char.chr ((hex_val hex.[2 * i] lsl 4) lor hex_val hex.[(2 * i) + 1]))
+      in
+      Expr.bytes raw
   | "mdata" ->
       let o = to_obj v in
       (* the data are whatever the exporter attached; only the expression is read *)
@@ -165,20 +182,53 @@ let parse_ind p o =
     List.map
       (fun j ->
         let o = to_obj j in
-        only "inductive type" o
-          [
-            "all";
-            "ctors";
-            "isRec";
-            "isReflexive";
-            "isUnsafe";
-            "levelParams";
-            "name";
-            "numIndices";
-            "numNested";
-            "numParams";
-            "type";
-          ];
+        let flags =
+          if p.v32 then begin
+            only "inductive type" o
+              [
+                "all";
+                "ctors";
+                "hasEta";
+                "hasLargeElim";
+                "hasProjections";
+                "isImpredicative";
+                "isK";
+                "isRec";
+                "isUnsafe";
+                "levelParams";
+                "name";
+                "numIndices";
+                "numNested";
+                "numParams";
+                "type";
+              ];
+            Claim.V32
+              {
+                is_impredicative = to_bool (field o "isImpredicative");
+                is_k = to_bool (field o "isK");
+                has_projections = to_bool (field o "hasProjections");
+                has_eta = to_bool (field o "hasEta");
+                has_large_elim = to_bool (field o "hasLargeElim");
+              }
+          end
+          else begin
+            only "inductive type" o
+              [
+                "all";
+                "ctors";
+                "isRec";
+                "isReflexive";
+                "isUnsafe";
+                "levelParams";
+                "name";
+                "numIndices";
+                "numNested";
+                "numParams";
+                "type";
+              ];
+            Claim.V31 { is_reflexive = to_bool (field o "isReflexive") }
+          end
+        in
         {
           Claim.name = name p (geti o "name");
           lparams = names_of p (field o "levelParams");
@@ -188,7 +238,7 @@ let parse_ind p o =
           nparams = getn o "numParams";
           nindices = getn o "numIndices";
           is_rec = to_bool (field o "isRec");
-          is_reflexive = to_bool (field o "isReflexive");
+          flags;
           nnested = getn o "numNested";
           unsafe = to_bool (field o "isUnsafe");
         })
@@ -318,7 +368,7 @@ let parse_decl p kind o =
   | "inductive" -> parse_ind p o
   | k -> malformed "unknown declaration kind %s" k
 
-let check_meta o =
+let check_meta p o =
   only "meta" o [ "exporter"; "format"; "lean" ];
   let strings what o ks =
     let o = to_obj o in
@@ -331,15 +381,16 @@ let check_meta o =
   only "meta.format" fmt [ "version" ];
   let v = to_str (field fmt "version") in
   match String.split_on_char '.' v with
-  | "3" :: "1" :: _ -> ()
-  | _ -> decline "export format version %s is not supported (3.1.x is)" v
+  | "3" :: "1" :: _ -> p.v32 <- false
+  | "3" :: "2" :: _ -> p.v32 <- true
+  | _ -> decline "export format version %s is not supported (3.1.x and 3.2.x are)" v
 
 let line p (s : string) : item =
   let j = try J.from_string s with Yojson.Json_error m -> malformed "not valid JSON: %s" m in
   let o = to_obj j in
   match o with
   | [ ("meta", m) ] ->
-      check_meta (to_obj m);
+      check_meta p (to_obj m);
       Meta
   | _ -> (
       match (List.assoc_opt "in" o, List.assoc_opt "il" o, List.assoc_opt "ie" o) with

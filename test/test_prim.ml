@@ -12,9 +12,14 @@ let check_file ?(trust = false) f =
   Prim.trust_all := false;
   r
 
-(* the primitives of an official Init export (toolchain 4.34.0-rc2), cut with tools/slice.py: the source of every digest
-   that no other corpus file defines (gcd, land, lor, xor, shifts, log2, ...) *)
-let prims_file = Filename.concat (Filename.concat "../tests" "prims") "init-4.34.0-rc2.ndjson"
+(* the primitives of official Init exports (toolchains 4.34.0-rc2 and 4.38.0-rc2): the source of every digest
+   that no other corpus file defines (gcd, land, lor, xor, shifts, log2, String, ByteArray, ...) *)
+let prims_files =
+  [
+    Filename.concat (Filename.concat "../tests" "prims") "init-4.34.0-rc2.ndjson";
+    Filename.concat (Filename.concat "../tests" "prims") "init-4.38.0-rc2.ndjson";
+  ]
+
 let accepted = function Check.Accept -> true | _ -> false
 
 (* with the digests of the genuine definitions in the table, the official files that use literals are accepted *)
@@ -27,11 +32,14 @@ let genuine_accepted () =
       "other/nat-lit-ble.ndjson";
       "tutorial/102_aNatLit.ndjson";
     ];
-  (* the primitives file is itself accepted without trusting any name: its definitions are the genuine ones *)
-  let ic = open_in_bin prims_file in
-  let r = Check.run ic in
-  close_in ic;
-  Alcotest.(check bool) "init primitives" true (accepted r)
+  (* each primitives file is itself accepted without trusting any name: its definitions are the genuine ones *)
+  List.iter
+    (fun prims_file ->
+      let ic = open_in_bin prims_file in
+      let r = Check.run ic in
+      close_in ic;
+      Alcotest.(check bool) ("init primitives " ^ prims_file) true (accepted r))
+    prims_files
 
 (* every digest in the table is the digest of an official definition found in the corpus *)
 let table_matches_corpus () =
@@ -60,7 +68,7 @@ let table_matches_corpus () =
            ic);
       close_in ic;
       Prim.trust_all := false)
-    (prims_file :: List.map corpus files);
+    (prims_files @ List.map corpus files);
   Hashtbl.iter
     (fun key name ->
       let digest = List.nth (String.split_on_char ' ' key) 1 in

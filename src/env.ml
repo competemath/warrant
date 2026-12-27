@@ -18,6 +18,12 @@ let rec find e n =
 
 let mem e n = find e n <> None
 let size e = Name.Tbl.length e.tbl
+
+let axioms e =
+  let acc = ref [] in
+  Name.Tbl.iter (fun n d -> match d.Decl.kind with Decl.Axiom -> acc := n :: !acc | _ -> ()) e.tbl;
+  List.sort (fun a b -> String.compare (Name.to_string a) (Name.to_string b)) !acc
+
 let overlay e = { id = fresh_id (); tbl = Name.Tbl.create 16; parent = Some e; is_overlay = true }
 
 let insert e (d : Decl.t) =

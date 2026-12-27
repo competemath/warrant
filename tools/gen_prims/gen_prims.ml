@@ -25,6 +25,11 @@ let prims =
     "Nat.shiftRight";
     "Nat.pow";
     "Nat.log2";
+    "String";
+    "ByteArray";
+    "UInt8.ofNat";
+    "ByteArray.size";
+    "ByteArray.getAsNat!";
   ]
 
 let () =

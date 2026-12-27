@@ -9,6 +9,7 @@ val id : t -> Evidence.env_id
 val find : t -> Name.t -> Decl.t option
 val mem : t -> Name.t -> bool
 val size : t -> int
+val axioms : t -> Name.t list
 
 val overlay : t -> t
 (** A scratch extension used while an inductive block is being checked; it has a new identity, so no

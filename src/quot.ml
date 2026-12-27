@@ -43,9 +43,10 @@ let check_eq env =
 (* α → α → Prop, under the binders in scope: [a] is the de Bruijn index of α when the relation type is built *)
 let rel_ty a = E.pi (b a) (E.pi (b (a + 1)) prop)
 
-(* [expected kind lparams]: the canonical name and type, written with the universe parameter names the file chose
-   (renaming a universe parameter changes nothing); the number of parameters must be the canonical one *)
-let expected (kind : Decl.quot_kind) (lps : Name.t list) =
+(* [expected ~v32 kind lparams]: the canonical name and type, written with the universe parameter names the file chose
+   (renaming a universe parameter changes nothing); the number of parameters must be the canonical one.
+   In Lean v4.38 (format 3.2.x), [Quot] lives in [Sort (max 1 u)] rather than [Sort u]. *)
+let expected ~v32 (kind : Decl.quot_kind) (lps : Name.t list) =
   let arity = match kind with Decl.QLift -> 2 | _ -> 1 in
   if List.length lps <> arity || (arity = 2 && List.nth lps 0 == List.nth lps 1) then
     reject "quotient: wrong universe parameters";
@@ -57,7 +58,9 @@ let expected (kind : Decl.quot_kind) (lps : Name.t list) =
   let eq_lv_level = lv in
   ignore eq_lv_level;
   match kind with
-  | Decl.QType -> (n_quot, E.pi (sort lu) (E.pi (rel_ty 0) (sort lu)))
+  | Decl.QType ->
+      let res = if v32 then Level.max (Level.succ Level.zero) lu else lu in
+      (n_quot, E.pi (sort lu) (E.pi (rel_ty 0) (sort res)))
   | Decl.QCtor ->
       (* {α : Sort u} → (r : α → α → Prop) → α → @Quot α r *)
       (n_mk, E.pi (sort lu) (E.pi (rel_ty 0) (E.pi (b 1) (quot_c %@ b 2 %@ b 1))))
@@ -89,8 +92,8 @@ let expected (kind : Decl.quot_kind) (lps : Name.t list) =
       let q_ty = quot_c %@ b 3 %@ b 2 in
       (n_ind, E.pi (sort lu) (E.pi (rel_ty 0) (E.pi beta_ty (E.pi mk_ty (E.pi q_ty (b 2 %@ b 0))))))
 
-let admit env (kind : Decl.quot_kind) name lparams ty : Evidence.Quot_ok.t =
-  let n, expected_ty = expected kind lparams in
+let admit ?(v32 = false) env (kind : Decl.quot_kind) name lparams ty : Evidence.Quot_ok.t =
+  let n, expected_ty = expected ~v32 kind lparams in
   if name != n then reject "quotient: unexpected name %s" (Name.to_string name);
   if ty != expected_ty then
     reject "quotient: the type of %s is not the expected one" (Name.to_string name);

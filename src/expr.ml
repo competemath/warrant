@@ -11,6 +11,7 @@ and node =
   | Let of t * t * t
   | Nat of Z.t
   | Str of string
+  | Bytes of string
   | Proj of Name.t * int * t
 
 (* Hash-consing through a weak set: a term nobody refers to any more is collectable (the type checker builds
@@ -49,7 +50,7 @@ let shallow_hash a =
     | Pi (d, b) -> Hashtbl.hash (6, d.id, b.id)
     | Let (t, v, b) -> Hashtbl.hash (7, t.id, v.id, b.id)
     | Proj (n, i, s) -> Hashtbl.hash (8, n.Name.id, i, s.id)
-    | Nat _ | Str _ -> 0
+    | Nat _ | Str _ | Bytes _ -> 0
   in
   hash_mask land h
 
@@ -91,6 +92,7 @@ end)
 
 let nat_tbl : t ZH.t = ZH.create 64
 let str_tbl : (string, t) Hashtbl.t = Hashtbl.create 64
+let bytes_tbl : (string, t) Hashtbl.t = Hashtbl.create 64
 
 let next_id () =
   let i = !counter in
@@ -158,6 +160,23 @@ let str s =
       Hashtbl.add str_tbl s e;
       e
 
+let bytes b =
+  match Hashtbl.find_opt bytes_tbl b with
+  | Some e -> e
+  | None ->
+      let e =
+        {
+          id = next_id ();
+          node = Bytes b;
+          lbr = 0;
+          has_fvar = false;
+          maxfv = 0;
+          has_lparam = false;
+        }
+      in
+      Hashtbl.add bytes_tbl b e;
+      e
+
 let proj n i e = mk (Proj (n, i, e)) e.lbr e.maxfv e.has_lparam
 let mk_app f args = List.fold_left app f args
 let rec get_app_fn e = match e.node with App (f, _) -> get_app_fn f | _ -> e
@@ -187,7 +206,7 @@ let replace (f : int -> t -> t option) (e : t) : t =
               | Pi (d, b) -> pi (go off d) (go (off + 1) b)
               | Let (t, v, b) -> let_ (go off t) (go off v) (go (off + 1) b)
               | Proj (n, i, s) -> proj n i (go off s)
-              | BVar _ | FVar _ | Sort _ | Const _ | Nat _ | Str _ -> e
+              | BVar _ | FVar _ | Sort _ | Const _ | Nat _ | Str _ | Bytes _ -> e
             in
             memo_used := true;
             Hashtbl.add (Lazy.force memo) key r;
@@ -271,7 +290,7 @@ let has_loose_bvar e i =
         | Lam (d, b) | Pi (d, b) -> go off d || go (off + 1) b
         | Let (t, v, b) -> go off t || go off v || go (off + 1) b
         | Proj (_, _, s) -> go off s
-        | FVar _ | Sort _ | Const _ | Nat _ | Str _ -> false
+        | FVar _ | Sort _ | Const _ | Nat _ | Str _ | Bytes _ -> false
       end
   in
   go 0 e
@@ -293,7 +312,7 @@ let consts e =
       | Proj (n, _, s) ->
           if not (List.memq n !acc) then acc := n :: !acc;
           go s
-      | BVar _ | FVar _ | Sort _ | Nat _ | Str _ -> ()
+      | BVar _ | FVar _ | Sort _ | Nat _ | Str _ | Bytes _ -> ()
     end
   in
   go e;
@@ -312,7 +331,7 @@ let for_all_fvars p e =
       | App (a, b) | Lam (a, b) | Pi (a, b) -> go a && go b
       | Let (t, v, b) -> go t && go v && go b
       | Proj (_, _, s) -> go s
-      | BVar _ | Sort _ | Const _ | Nat _ | Str _ -> true
+      | BVar _ | Sort _ | Const _ | Nat _ | Str _ | Bytes _ -> true
     end
   in
   go e
@@ -328,7 +347,7 @@ let exists_const p e =
       | App (a, b) | Lam (a, b) | Pi (a, b) -> go a || go b
       | Let (t, v, b) -> go t || go v || go b
       | Proj (_, _, s) -> go s
-      | BVar _ | FVar _ | Sort _ | Nat _ | Str _ -> false
+      | BVar _ | FVar _ | Sort _ | Nat _ | Str _ | Bytes _ -> false
     end
   in
   go e
@@ -347,4 +366,10 @@ let rec to_string e =
   | Let (t, v, b) -> "(let " ^ to_string t ^ " := " ^ to_string v ^ "; " ^ to_string b ^ ")"
   | Nat z -> Z.to_string z
   | Str s -> Printf.sprintf "%S" s
+  | Bytes b ->
+      let buf = Buffer.create (2 + (2 * String.length b)) in
+      Buffer.add_string buf "b\"";
+      String.iter (fun c -> Buffer.add_string buf (Printf.sprintf "%02x" (Char.code c))) b;
+      Buffer.add_char buf '"';
+      Buffer.contents buf
   | Proj (n, i, s) -> to_string s ^ "." ^ Name.to_string n ^ "#" ^ string_of_int i

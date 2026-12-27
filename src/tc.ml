@@ -155,6 +155,12 @@ let n_nat = nm "Nat"
 let n_nat_zero = nm "Nat.zero"
 let n_nat_succ = nm "Nat.succ"
 let n_string = nm "String"
+let n_byte_array = nm "ByteArray"
+let n_uint8 = nm "UInt8"
+let n_uint8_of_nat = nm "UInt8.ofNat"
+let n_array_mk = nm "Array.mk"
+let n_byte_array_size = nm "ByteArray.size"
+let n_byte_array_get_as_nat = nm "ByteArray.getAsNat!"
 let n_char = nm "Char"
 let n_char_of_nat = nm "Char.ofNat"
 let n_list_nil = nm "List.nil"
@@ -216,9 +222,12 @@ let unfold_definition st e =
 let induct_of st n =
   match find_decl st n with Some { kind = Decl.Induct i; _ } -> Some i | _ -> None
 
+let is_v32_ind st n = match induct_of st n with Some i -> i.is_v32 | None -> false
+
 let is_structure_like st n =
   match induct_of st n with
-  | Some i -> List.length i.ctors = 1 && i.nindices = 0 && not i.is_rec
+  | Some i ->
+      if i.is_v32 then i.has_eta else List.length i.ctors = 1 && i.nindices = 0 && not i.is_rec
   | None -> false
 
 let ctor_of st n = match find_decl st n with Some { kind = Decl.Ctor c; _ } -> Some c | _ -> None
@@ -269,6 +278,20 @@ let string_lit_to_ctor st s =
       nil !cps
   in
   E.app (mk_const (string_ctor_name st)) lst
+
+(* Lean 4.38 (inductive.cpp:byte_array_lit_data): `Array.mk [UInt8.ofNat b0, ...]` *)
+let byte_array_lit_data b =
+  let uint8_ty = mk_const n_uint8 in
+  let u0 = [ Level.zero ] in
+  let nil = E.app (E.const n_list_nil u0) uint8_ty in
+  let cons = E.app (E.const n_list_cons u0) uint8_ty in
+  let of_nat = mk_const n_uint8_of_nat in
+  let lst = ref nil in
+  for i = String.length b - 1 downto 0 do
+    let byte = E.app of_nat (E.nat (Z.of_int (Char.code b.[i]))) in
+    lst := E.mk_app cons [ byte; !lst ]
+  done;
+  E.mk_app (E.const n_array_mk u0) [ uint8_ty; !lst ]
 
 (* ---- reduction ---- *)
 
@@ -322,7 +345,7 @@ let nat_lit_ext st e =
 
 let rec whnf_core ?(cheap_rec = false) ?(cheap_proj = false) st e =
   match e.E.node with
-  | E.BVar _ | E.Sort _ | E.Pi _ | E.Lam _ | E.Nat _ | E.Str _ | E.Const _ -> e
+  | E.BVar _ | E.Sort _ | E.Pi _ | E.Lam _ | E.Nat _ | E.Str _ | E.Bytes _ | E.Const _ -> e
   | E.Let (_, v, b) -> whnf_core ~cheap_rec ~cheap_proj st (E.instantiate1 b v)
   | E.FVar id -> (
       match (local_of id).lval with Some v -> whnf_core ~cheap_rec ~cheap_proj st v | None -> e)
@@ -334,8 +357,8 @@ let rec whnf_core ?(cheap_rec = false) ?(cheap_proj = false) st e =
           tick ();
           let r =
             match e.node with
-            | E.Proj (_, i, s) -> (
-                match reduce_proj st ~cheap_rec ~cheap_proj i s with
+            | E.Proj (sname, i, s) -> (
+                match reduce_proj st ~cheap_rec ~cheap_proj sname i s with
                 | Some r -> whnf_core ~cheap_rec ~cheap_proj st r
                 | None -> e)
             | _ -> (
@@ -354,17 +377,31 @@ let rec whnf_core ?(cheap_rec = false) ?(cheap_proj = false) st e =
           if cacheable then cadd st.c.whnf_core e r;
           r)
 
-and reduce_proj st ~cheap_rec ~cheap_proj i s =
+and reduce_proj_core st sname i s' =
+  match s'.node with
+  | E.Str str when is_v32_ind st n_string ->
+      if sname == n_string && i = 0 && Prim.genuine st.env "String" then Some (E.bytes str)
+      else None
+  | E.Bytes b ->
+      if
+        sname == n_byte_array && i = 0 && Prim.genuine st.env "ByteArray"
+        && Prim.genuine st.env "UInt8.ofNat" && nat_ok st
+      then Some (byte_array_lit_data b)
+      else None
+  | _ -> (
+      let s' = match s'.node with E.Str str -> whnf st (string_lit_to_ctor st str) | _ -> s' in
+      match (E.get_app_fn s').node with
+      | E.Const (c, _) -> (
+          match ctor_of st c with
+          | Some ci when ci.induct == sname ->
+              let args = E.get_app_args s' in
+              List.nth_opt args (ci.cparams + i)
+          | _ -> None)
+      | _ -> None)
+
+and reduce_proj st ~cheap_rec ~cheap_proj sname i s =
   let s' = if cheap_proj then whnf_core ~cheap_rec ~cheap_proj st s else whnf st s in
-  let s' = match s'.node with E.Str str -> whnf st (string_lit_to_ctor st str) | _ -> s' in
-  match (E.get_app_fn s').node with
-  | E.Const (c, _) -> (
-      match ctor_of st c with
-      | Some ci ->
-          let args = E.get_app_args s' in
-          List.nth_opt args (ci.cparams + i)
-      | None -> None)
-  | _ -> None
+  reduce_proj_core st sname i s'
 
 and reduce_rec st ~cheap_rec ~cheap_proj e =
   match (E.get_app_fn e).node with
@@ -401,20 +438,27 @@ and reduce_quot st e q =
         Some (E.mk_app r extra)
 
 and reduce_recursor st ~cheap_rec ~cheap_proj e (r : Decl.recursor) rec_lparams ls =
+  let iv_opt = induct_of st r.major_induct in
+  let v32 = match iv_opt with Some iv -> iv.is_v32 | None -> false in
+  let allow_reduce = match iv_opt with Some iv when iv.is_v32 -> iv.has_large_elim | _ -> true in
   let args = Array.of_list (E.get_app_args e) in
   let major_idx = r.rparams + r.nmotives + r.nminors + r.rindices in
-  if Array.length args <= major_idx then None
+  if (not allow_reduce) || Array.length args <= major_idx then None
   else if List.length ls <> List.length rec_lparams then None
   else begin
     let major = args.(major_idx) in
     let major =
       if r.k then match to_ctor_when_k st r major with Some c -> c | None -> major else major
     in
-    let major = if cheap_rec then whnf_core ~cheap_rec ~cheap_proj st major else whnf st major in
+    let major =
+      if v32 && is_prop_type st (infer_only st major) then major
+      else if cheap_rec then whnf_core ~cheap_rec ~cheap_proj st major
+      else whnf st major
+    in
     let major =
       match major.node with
       | E.Nat z -> nat_lit_to_ctor st z
-      | E.Str s -> whnf st (string_lit_to_ctor st s)
+      | E.Str s when not (is_v32_ind st n_string) -> whnf st (string_lit_to_ctor st s)
       | _ -> to_ctor_when_structure st r.major_induct major
     in
     match (E.get_app_fn major).node with
@@ -463,7 +507,8 @@ and to_ctor_when_structure st ind_name e =
         let e_type = whnf st raw_type in
         match (E.get_app_fn e_type).node with
         | E.Const (i, ls) when i == ind_name -> (
-            if is_prop_type st raw_type || is_prop_type st e_type then e
+            if (not (is_v32_ind st i)) && (is_prop_type st raw_type || is_prop_type st e_type) then
+              e
             else
               match induct_of st i with
               | Some { ctors = [ c ]; nparams; _ } -> (
@@ -482,12 +527,28 @@ and reduce_nat st e =
   match e.node with
   | E.App (f, a) -> (
       match f.node with
+      | E.Const (n, _)
+        when n == n_byte_array_size && nat_ok st && Prim.genuine st.env "ByteArray.size" -> (
+          match (whnf st a).node with
+          | E.Bytes b -> Some (E.nat (Z.of_int (String.length b)))
+          | _ -> None)
       | E.Const (n, _) when n == n_nat_succ && nat_ok st -> (
           match nat_lit_ext st (whnf st a) with Some z -> Some (E.nat (Z.succ z)) | None -> None)
       | E.Const (n, _) when n == n_nat_log2 && Prim.genuine st.env "Nat.log2" -> (
           match nat_lit_ext st (whnf st a) with Some z -> Some (E.nat (log2 z)) | None -> None)
       | E.App (g, a1) -> (
           match g.node with
+          | E.Const (n, _)
+            when n == n_byte_array_get_as_nat && nat_ok st
+                 && Prim.genuine st.env "ByteArray.getAsNat!" -> (
+              match ((whnf st a1).node, nat_lit_ext st (whnf st a)) with
+              | E.Bytes b, Some idx ->
+                  if Z.fits_int idx then
+                    let i = Z.to_int idx in
+                    if i >= 0 && i < String.length b then Some (E.nat (Z.of_int (Char.code b.[i])))
+                    else Some (E.nat Z.zero)
+                  else Some (E.nat Z.zero)
+              | _ -> None)
           | E.Const (n, _) -> (
               match List.assq_opt n nat_binop_tbl with
               | Some op
@@ -506,7 +567,7 @@ and reduce_nat st e =
 
 and whnf st e =
   match e.node with
-  | E.BVar _ | E.Sort _ | E.Pi _ | E.Lam _ | E.Nat _ | E.Str _ -> e
+  | E.BVar _ | E.Sort _ | E.Pi _ | E.Lam _ | E.Nat _ | E.Str _ | E.Bytes _ -> e
   | _ -> (
       match cfind st.c.whnf e with
       | Some r -> r
@@ -596,6 +657,9 @@ and infer_core st ~check e =
   | E.Str _ ->
       if check && find_decl st n_string = None then reject "String literal without String";
       mk_const n_string
+  | E.Bytes _ ->
+      if check && find_decl st n_byte_array = None then reject "ByteArray literal without ByteArray";
+      mk_const n_byte_array
   | E.Const (n, ls) -> (
       match find_decl st n with
       | None -> reject "unknown constant %s" (Name.to_string n)
@@ -678,7 +742,9 @@ and infer_proj st ~check sname idx s =
   match (E.get_app_fn st_ty).node with
   | E.Const (i, ls) when i == sname -> (
       match induct_of st i with
-      | Some { ctors = [ c ]; nparams; nindices = 0; _ } -> (
+      | Some { is_v32 = true; has_projections = false; _ } ->
+          reject "projection: %s does not have projections" (Name.to_string i)
+      | Some { ctors = [ c ]; nparams; nindices = 0; is_v32; _ } -> (
           let args = E.get_app_args st_ty in
           if List.length args <> nparams then reject "projection: wrong number of parameters";
           match find_decl st c with
@@ -686,8 +752,11 @@ and infer_proj st ~check sname idx s =
               if idx >= ci.nfields then reject "projection index out of range";
               (* the structure is a proposition if either presentation of its type is one: the type as inferred, or its
                  normal form (a type that is a proposition by declaration can normalise to something whose sort is
-                 stuck) *)
-              let is_prop = is_prop_type st raw_ty || is_prop_type st st_ty in
+                 stuck). In format 3.2.x, has_projections already guarantees non-impredicativity so every field of a Prop
+                 structure lives in Prop. *)
+              let check_prop_field =
+                (not is_v32) && (is_prop_type st raw_ty || is_prop_type st st_ty)
+              in
               let ct = ref (E.inst_lparams cd.lparams ls cd.ty) in
               List.iter
                 (fun a ->
@@ -697,14 +766,14 @@ and infer_proj st ~check sname idx s =
               for k = 0 to idx - 1 do
                 let d, b = ensure_pi st !ct in
                 if E.has_loose_bvar b 0 then begin
-                  if is_prop && not (is_prop_type st d) then
+                  if check_prop_field && not (is_prop_type st d) then
                     reject "projection of a proof into a non-proposition";
                   ct := E.instantiate1 b (E.proj i k s)
                 end
                 else ct := E.instantiate1 b s
               done;
               let d, _ = ensure_pi st !ct in
-              if is_prop && not (is_prop_type st d) then
+              if check_prop_field && not (is_prop_type st d) then
                 reject "projection of a proof into a non-proposition";
               d
           | _ -> reject "projection: not a structure")
@@ -743,6 +812,7 @@ and quick_is_def_eq st a b =
     | E.Sort l1, E.Sort l2 -> if Level.equiv l1 l2 then `True else `False
     | E.Nat x, E.Nat y -> if Z.equal x y then `True else `False
     | E.Str x, E.Str y -> if String.equal x y then `True else `False
+    | E.Bytes x, E.Bytes y -> if String.equal x y then `True else `False
     | _ -> `Unknown
 
 and is_def_eq_binding st a b =
@@ -798,6 +868,48 @@ and is_def_eq_offset_nat st t s =
       | Some pt, Some ps -> if is_def_eq st pt ps then `True else `False
       | _ -> `Unknown)
 
+and eta_expand_iota_reduce_recursor st s =
+  match (E.get_app_fn s).node with
+  | E.Const (n, ls) -> (
+      match find_decl st n with
+      | Some { kind = Decl.Rec r; lparams; _ } -> (
+          let args = E.get_app_args s in
+          let major_idx = r.rparams + r.nmotives + r.nminors + r.rindices in
+          if
+            List.length args > major_idx
+            || (not (is_v32_ind st r.major_induct))
+            || not (r.k || is_structure_like st r.major_induct)
+          then None
+          else
+            let n_exps = major_idx + 1 - List.length args in
+            let rec peel k ty fvars =
+              if k = 0 then Some fvars
+              else
+                match (whnf st ty).node with
+                | E.Pi (d, b) ->
+                    let fv = fresh_fvar d in
+                    peel (k - 1) (E.instantiate1 b (snd fv)) (fv :: fvars)
+                | _ -> None
+            in
+            let s_ty = infer_only st s in
+            let fvars_opt = peel n_exps s_ty [] in
+            match fvars_opt with
+            | None -> None
+            | Some fvars ->
+                let fvar_exprs = List.rev_map snd fvars in
+                let res =
+                  match
+                    reduce_recursor st ~cheap_rec:false ~cheap_proj:false (E.mk_app s fvar_exprs) r
+                      lparams ls
+                  with
+                  | Some red -> Some (mk_binding st E.lam fvars red)
+                  | None -> None
+                in
+                drop_locals st (List.map fst fvars);
+                res)
+      | _ -> None)
+  | _ -> None
+
 and try_eta_expansion st t s = try_eta_expansion_core st t s || try_eta_expansion_core st s t
 
 and try_eta_expansion_core st t s =
@@ -808,7 +920,8 @@ and try_eta_expansion_core st t s =
       match s_ty.node with
       | E.Pi (d, _) -> is_def_eq st t (E.lam d (E.app s (E.bvar 0)))
       | _ -> false)
-  | _ -> false
+  | _ -> (
+      match eta_expand_iota_reduce_recursor st s with Some s' -> is_def_eq st t s' | None -> false)
 
 and try_eta_struct st t s = try_eta_struct_core st t s || try_eta_struct_core st s t
 
@@ -818,36 +931,120 @@ and try_eta_struct_core st t s =
       match ctor_of st c with
       | Some ci ->
           let args = E.get_app_args s in
-          if List.length args <> ci.cparams + ci.nfields then false
+          let num_ctor_args = ci.cparams + ci.nfields in
+          let nargs = List.length args in
+          let v32 = is_v32_ind st ci.induct in
+          if nargs > num_ctor_args || ((not v32) && nargs <> num_ctor_args) then false
           else if not (is_structure_like st ci.induct) then false
-          else if not (is_def_eq st (infer_only st t) (infer_only st s)) then false
           else
-            List.for_all Fun.id
-              (List.mapi
-                 (fun i a -> i < ci.cparams || is_def_eq st (E.proj ci.induct (i - ci.cparams) t) a)
-                 args)
+            let t_ty = infer_only st t and s_ty = infer_only st s in
+            if not (is_def_eq st t_ty s_ty) then false
+            else if nargs = num_ctor_args then
+              List.for_all Fun.id
+                (List.mapi
+                   (fun i a ->
+                     i < ci.cparams || is_def_eq st (E.proj ci.induct (i - ci.cparams) t) a)
+                   args)
+            else
+              let rec peel ty fvars =
+                match ty.E.node with
+                | E.Pi (d, b) ->
+                    let fv = fresh_fvar d in
+                    peel (E.instantiate1 b (snd fv)) (fv :: fvars)
+                | _ -> fvars
+              in
+              let fvars = peel s_ty [] in
+              let fvar_exprs = List.rev_map snd fvars in
+              let t' = E.mk_app t fvar_exprs and s' = E.mk_app s fvar_exprs in
+              let s_args = E.get_app_args s' in
+              let ok =
+                List.length s_args = num_ctor_args
+                && List.for_all Fun.id
+                     (List.mapi
+                        (fun i a ->
+                          i < ci.cparams || is_def_eq st (E.proj ci.induct (i - ci.cparams) t') a)
+                        s_args)
+              in
+              drop_locals st (List.map fst fvars);
+              ok
       | None -> false)
   | _ -> false
+
+and is_unit_like st t =
+  tick ();
+  let rec peel_pi ty fvars =
+    let ty = whnf st ty in
+    match ty.E.node with
+    | E.Pi (d, b) ->
+        let fv = fresh_fvar d in
+        peel_pi (E.instantiate1 b (snd fv)) (fv :: fvars)
+    | _ -> (ty, fvars)
+  in
+  let head_ty, pi_fvars = peel_pi t [] in
+  let ok =
+    match (E.get_app_fn head_ty).node with
+    | E.Const (i, ls) when is_structure_like st i && is_v32_ind st i -> (
+        match induct_of st i with
+        | Some { ctors = [ c ]; _ } -> (
+            match find_decl st c with
+            | Some ({ kind = Decl.Ctor ci; _ } as cd) ->
+                let args = E.get_app_args head_ty in
+                if List.length args <> ci.cparams then false
+                else
+                  let rec drop_params k e =
+                    if k = 0 then e
+                    else match e.E.node with E.Pi (_, b) -> drop_params (k - 1) b | _ -> e
+                  in
+                  let ctor_ty =
+                    E.instantiate_rev
+                      (drop_params ci.cparams (E.inst_lparams cd.lparams ls cd.ty))
+                      (Array.of_list args)
+                  in
+                  let rec check_fields ty fvars =
+                    match ty.E.node with
+                    | E.Pi (d, b) ->
+                        if (not (is_prop_type st d)) && not (is_unit_like st d) then begin
+                          drop_locals st (List.map fst fvars);
+                          false
+                        end
+                        else
+                          let fv = fresh_fvar d in
+                          check_fields (whnf st (E.instantiate1 b (snd fv))) (fv :: fvars)
+                    | _ ->
+                        drop_locals st (List.map fst fvars);
+                        true
+                  in
+                  check_fields ctor_ty []
+            | _ -> false)
+        | _ -> false)
+    | _ -> false
+  in
+  drop_locals st (List.map fst pi_fvars);
+  ok
 
 and is_def_eq_unit_like st t s =
   let t_ty = whnf st (infer_only st t) in
   match (E.get_app_fn t_ty).node with
   | E.Const (i, _) when is_structure_like st i -> (
-      match induct_of st i with
-      | Some { ctors = [ c ]; _ } -> (
-          match ctor_of st c with
-          | Some { nfields = 0; _ } -> is_def_eq st t_ty (infer_only st s)
-          | _ -> false)
-      | _ -> false)
-  | _ -> false
+      if is_v32_ind st i then is_unit_like st t_ty && is_def_eq st t_ty (infer_only st s)
+      else
+        match induct_of st i with
+        | Some { ctors = [ c ]; _ } -> (
+            match ctor_of st c with
+            | Some { nfields = 0; _ } -> is_def_eq st t_ty (infer_only st s)
+            | _ -> false)
+        | _ -> false)
+  | _ -> is_unit_like st t_ty && is_def_eq st t_ty (infer_only st s)
 
 and try_string_lit_expansion st t s =
-  match (t.node, s.node) with
-  | E.Str str, E.App _ when is_string_ctor (E.get_app_fn s) ->
-      `Res (is_def_eq_core st (string_lit_to_ctor st str) s)
-  | E.App _, E.Str str when is_string_ctor (E.get_app_fn t) ->
-      `Res (is_def_eq_core st t (string_lit_to_ctor st str))
-  | _ -> `Unknown
+  if is_v32_ind st n_string then `Unknown
+  else
+    match (t.node, s.node) with
+    | E.Str str, E.App _ when is_string_ctor (E.get_app_fn s) ->
+        `Res (is_def_eq_core st (string_lit_to_ctor st str) s)
+    | E.App _, E.Str str when is_string_ctor (E.get_app_fn t) ->
+        `Res (is_def_eq_core st t (string_lit_to_ctor st str))
+    | _ -> `Unknown
 
 and compare_hints (h1 : Decl.hints) (h2 : Decl.hints) =
   match (h1, h2) with
@@ -957,21 +1154,14 @@ and lazy_delta st tn sn =
 
 (* Two projections of the same field: unfold the structures lazily, side by side, and project as soon as neither can
    be unfolded further. Comparing the structures whole would evaluate fields that the projection never looks at. *)
-and proj_reduce_core st e idx =
-  let e' = whnf_core st e in
-  match (E.get_app_fn e').node with
-  | E.Const (c, _) -> (
-      match ctor_of st c with
-      | Some ci -> List.nth_opt (E.get_app_args e') (ci.cparams + idx)
-      | None -> None)
-  | _ -> None
+and proj_reduce_core st sname e idx = reduce_proj_core st sname idx (whnf_core st e)
 
-and lazy_delta_proj st tc sc idx =
+and lazy_delta_proj st sname tc sc idx =
   match lazy_delta_step st tc sc with
   | `Done true -> true
-  | `Next (a, b) -> lazy_delta_proj st a b idx
+  | `Next (a, b) -> lazy_delta_proj st sname a b idx
   | `Done false | `Stuck -> (
-      match (proj_reduce_core st tc idx, proj_reduce_core st sc idx) with
+      match (proj_reduce_core st sname tc idx, proj_reduce_core st sname sc idx) with
       | Some t, Some s -> is_def_eq_core st t s
       | _ -> is_def_eq_core st tc sc)
 
@@ -1015,7 +1205,8 @@ and after_delta st tn sn =
   else
     match (tn.node, sn.node) with
     | E.FVar a, E.FVar b when a = b -> true
-    | E.Proj (_, i, x), E.Proj (_, j, y) when i = j && lazy_delta_proj st x y i -> true
+    | E.Proj (s1, i, x), E.Proj (s2, j, y) when s1 == s2 && i = j && lazy_delta_proj st s1 x y i ->
+        true
     | _ -> (
         let tnn = whnf_core st tn and snn = whnf_core st sn in
         if tnn != tn || snn != sn then is_def_eq_core st tnn snn
